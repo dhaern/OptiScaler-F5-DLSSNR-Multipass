@@ -705,6 +705,8 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Before the finished-picture pass, which composes from what the virtual upscaler's call captured this frame.
         if (cq && device12 && !libraryChain)
             NativeMotionDx12::OnPresent(pSwapChain, cq, device12);
+        else if (isD3D11 && isCurrent && !libraryChain)
+            D3D12Hooks::StopWoWBuffers(nullptr, "api-changed");
 
         if (cq && !libraryChain && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
             DlssNr::ApplyToFinishedPicture(pSwapChain, cq);
@@ -1294,6 +1296,7 @@ ULONG STDMETHODCALLTYPE WrappedIDXGISwapChain4::Release()
         if (State::Instance().currentWrappedSwapchain == this)
             State::Instance().currentWrappedSwapchain = nullptr;
 
+        D3D12Hooks::StopWoWBuffers(_real, "chain-released");
         if (State::Instance().currentRealSwapchain == _real)
             State::Instance().currentRealSwapchain = nullptr;
 
