@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <plugins/D3D12Resources.h>
 #include "wrapped_swapchain.h"
 #include <dlssnr/DlssNr.h>
 #include <hooks/DxgiSwapchainSizing.h>
@@ -706,7 +707,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         if (cq && device12 && !libraryChain)
             NativeMotionDx12::OnPresent(pSwapChain, cq, device12);
         else if (isD3D11 && isCurrent && !libraryChain)
-            D3D12Hooks::StopWoWBuffers(nullptr, "api-changed");
+            D3D12Resources::Retire("api-changed");
 
         if (cq && !libraryChain && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
             DlssNr::ApplyToFinishedPicture(pSwapChain, cq);
@@ -1296,7 +1297,6 @@ ULONG STDMETHODCALLTYPE WrappedIDXGISwapChain4::Release()
         if (State::Instance().currentWrappedSwapchain == this)
             State::Instance().currentWrappedSwapchain = nullptr;
 
-        D3D12Hooks::StopWoWBuffers(_real, "chain-released");
         if (State::Instance().currentRealSwapchain == _real)
             State::Instance().currentRealSwapchain = nullptr;
 

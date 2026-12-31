@@ -17,9 +17,6 @@ class D3D12Hooks
     static bool Hook();
     static void HookAgility(HMODULE module);
     static void HookDevice(ID3D12Device* device);
-    static void SetWoWBufferModule(HMODULE module);
-    static void PresentWoWBuffers(IDXGISwapChain* chain, ID3D12Device* device, ID3D12CommandQueue* fgGameQueue);
-    static void StopWoWBuffers(IDXGISwapChain* chain, const char* reason);
     static void CaptureDevice(ID3D12CommandQueue* queue);
     static void Unhook();
     static void SetRootSignatureTracking(bool enable);

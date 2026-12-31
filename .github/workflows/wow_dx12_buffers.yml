@@ -1,0 +1,35 @@
+name: WoW DX12 Buffer Allocator
+on:
+  pull_request:
+    paths:
+      - 'plugins/WoWDx12Buffers/**'
+      - 'plugin_sdk/**'
+      - '.github/workflows/wow_dx12_buffers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: plugins/WoWDx12Buffers
+        shell: cmd
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build the ASI and check live D3D12 regions on WARP
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          call build.cmd || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /MD /W4 /WX tests\live_regions.cpp d3d12.lib dxgi.lib /Foobj\Release\ /Fe:bin\Release\live_regions.exe || exit /b 1
+          bin\Release\live_regions.exe --warp || exit /b 1
+      - uses: actions/upload-artifact@v7.0.0
+        with:
+          name: WoWDx12Buffers-${{ github.run_number }}
+          path: plugins/WoWDx12Buffers/bin/Release/WoWDx12Buffers.asi
+          if-no-files-found: error
+          retention-days: 14

@@ -48,10 +48,11 @@ extern "C"
 {
 #endif
 
-#define OPTI_PLUGIN_API_VERSION 3
+#define OPTI_PLUGIN_API_VERSION 4
 
     // Handle of the calling plugin, given to OptiPluginInit
     typedef struct OptiPlugin OptiPlugin;
+    struct OptiD3D12Callbacks;
 
     // Called every frame while the tab is selected and the menu is open
     typedef void (*OptiDrawTabFn)(void* userData);
@@ -179,6 +180,10 @@ extern "C"
         // starts. Check with OPTI_API_HAS(api, RegisterProvider).
         bool (*RegisterProvider)(OptiPlugin* plugin, const char* name, OptiProviderKind kind, OptiGetProcFn getProc,
                                  void* userData);
+
+        // D3D12 resources (version 4). Optional, see optiscaler_d3d12_resources.h.
+        // Call only during OptiPluginInit. One registration per process, committed when initialization succeeds.
+        bool (*RegisterD3D12Resources)(OptiPlugin* plugin, const struct OptiD3D12Callbacks* callbacks);
 
     } OptiPluginApi;
 

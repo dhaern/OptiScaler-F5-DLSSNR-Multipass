@@ -23,7 +23,7 @@
 
 #include <misc/IdentifyGpu.h>
 #include <misc/REFrameworkCompat.h>
-#include <hooks/D3D12_Hooks.h>
+#include <plugins/D3D12Resources.h>
 #include <hooks/Reflex_Hooks.h>
 #include <menu/menu_overlay_dx.h>
 #include <native/NativeDriverDx12.h>
@@ -2118,7 +2118,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     }
     else if (willPresent && This == state.currentFGSwapchain &&
              (state.swapchainInteropApi != SwapchainInteropApi::None || VkPresentBridge::OutputActive()))
-        D3D12Hooks::StopWoWBuffers(nullptr, "interop");
+        D3D12Resources::Retire("interop");
 
     IFGFeature* fg = state.currentFG;
 

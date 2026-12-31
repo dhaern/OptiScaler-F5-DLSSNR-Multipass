@@ -1,18 +1,34 @@
 # WoW DX12 Buffer Allocator
 
-`WoWDx12Buffers.asi` is an optional plug-in for the [WoW Forever DX12 camera-turn stutter](https://github.com/ClassicWoWCommunity/forever-bugs/issues/706). It suballocates the small buffers from the profiled WoW call site instead of asking the driver for a committed allocation per buffer. The original trace and timings are in the [issue follow-up](https://github.com/ClassicWoWCommunity/forever-bugs/issues/706#issuecomment-8243833785).
+`WoWDx12Buffers.asi` addresses [DX12 camera-turn stutter in WoW Forever](https://github.com/ClassicWoWCommunity/forever-bugs/issues/706). When WoW creates many small buffers at once, asking the driver for a separate allocation for each one can stall a frame. The plug-in places up to 16 buffers in each 1 MiB heap. The [original measurements](https://github.com/ClassicWoWCommunity/forever-bugs/issues/706#issuecomment-8243833785) cover an earlier build on a Radeon RX 6900 XT.
+
+**WoW is an online game with anti-cheat.** Check the game's rules before loading third-party code. Injecting or loading an ASI is at your own risk.
 
 ## Build and load
 
-1. Build OptiScaler from the same checkout. The ASI needs the host hooks in this change; loading it in a stock OptiScaler build won't activate it.
+1. Use an OptiScaler build with plug-in API v4 and the D3D12 resource callbacks. The normal OptiScaler package does not include this ASI.
 2. From an x64 Visual Studio Developer Command Prompt with the C++ tools and Windows SDK installed, run `build.cmd` in this directory.
-3. Put `WoWDx12Buffers.asi`, `WoWDx12Buffers.profiles` and `WoWDx12Buffers.ini` from `bin\Release` together in OptiScaler's configured `[Plugins] Path`. Set `LoadAsiPlugins=true` under `[Plugins]`. Leave the ASI name unchanged and don't add `-loadlate`.
-4. Start Forever with native DirectX 12. `%TEMP%\WoWDx12Buffers-<PID>.log` records profile and adapter checks, substitutions and reasons for falling back. On the profiled setup, look for `profile=matched`, `coverage=0x7F` and then `state=armed` with a rising `placed` count. No hotkey is needed.
+3. Copy only `bin\Release\WoWDx12Buffers.asi` into OptiScaler's `[Plugins] Path`. Set `LoadAsiPlugins=true` under `[Plugins]`. No profile or plug-in INI is needed.
+4. Start `Wow.exe` with native DirectX 12 and Neural Rendering off. Use no frame generation or the built-in FSR FG with Upscaler input. The latter can be paused. Anti-Lag 2 and a frame cap do not disable the allocator.
+5. Look for `coverage=0x7F`, `state=armed` and a rising `placed` count in `%TEMP%\WoWDx12Buffers-<PID>.log`. The first eligible request uses the game's original allocation. A missing API or rejected registration is reported in OptiScaler's log.
 
 To turn it off, close the game and remove the ASI or add `WoWDx12Buffers.asi` to `[Plugins] DisabledAsi` before restarting.
 
 ## Scope
 
-The supplied profile identifies the exact Forever 1.60.1.71619 executable and its verified allocation call site. Unknown executable builds keep the original allocation path. The RX 6900 XT is the tested adapter. Other dedicated Radeon models are experimental (`DedicatedAMD=1`) and still have to pass the device and memory-budget checks. D3D11, Vulkan, NVIDIA, Intel and integrated graphics are outside the supported routes.
+There is no game version, GPU model or vendor list. The plug-in accepts only direct requests from the main `Wow.exe` image on the presenting D3D12 device. It checks the device interfaces, local memory budget and resource properties at runtime. Other executables decline registration. A swap-chain change on the same device does not retire the allocator. When the device changes, new requests use the original path until the previous device's tracked heaps, resources and calls have drained and the new device passes its checks.
 
-The plug-in only replaces the matching small `DEFAULT` buffers. It allocates a fresh placed resource for each request and never recycles a region inside a live heap. Placed resources share their heap's residency, so this is not a general replacement for committed allocations. A new profile needs separate validation of the client's allocation and residency behavior; matching a file version alone is not enough.
+Eligible buffers are strictly larger than 16 KiB and smaller than 64 KiB, `DEFAULT`, `COMMON`, row-major, with no resource flags and exactly `CREATE_NOT_ZEROED` on the heap. Each buffer gets a new 64 KiB region. A single surviving buffer keeps the full heap alive. `blocks_live`, `blocks_peak` and `resources_live` show that cost. Under memory pressure or contention the original allocation runs instead.
+
+Placed buffers share heap residency. Individual eviction, residency, priority or sharing requests on a replacement stop further substitutions. The original call still runs on that buffer and can fail. The plug-in returns the real result and cannot convert previously delivered buffers back to committed allocations. A heap property query alone does not stop substitutions if the reported properties match.
+
+## Live region check
+
+After `build.cmd`, run these commands from the same prompt:
+
+```cmd
+cl /nologo /std:c++20 /EHsc /O2 /MD /W4 /WX tests\live_regions.cpp d3d12.lib dxgi.lib /Foobj\Release\ /Fe:bin\Release\live_regions.exe
+bin\Release\live_regions.exe
+```
+
+CI passes `--warp` to use the Windows software adapter. An unavailable allocator contract fails the check. It verifies the SDK boundary, address ranges, interleaved release and heap destruction. It does not exercise the game or its swap chains.

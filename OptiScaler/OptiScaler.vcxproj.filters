@@ -341,6 +341,12 @@
     <ClInclude Include="plugins\PluginApi.h">
       <Filter>Plugins</Filter>
     </ClInclude>
+    <ClInclude Include="plugins\D3D12Resources.h">
+      <Filter>Plugins</Filter>
+    </ClInclude>
+    <ClInclude Include="..\plugin_sdk\optiscaler_d3d12_resources.h">
+      <Filter>Plugins</Filter>
+    </ClInclude>
     <ClInclude Include="..\plugin_sdk\optiscaler_plugin.h">
       <Filter>Plugins</Filter>
     </ClInclude>
@@ -1764,6 +1770,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="plugins\PluginApi.cpp">
+      <Filter>Plugins</Filter>
+    </ClCompile>
+    <ClCompile Include="plugins\D3D12Resources.cpp">
       <Filter>Plugins</Filter>
     </ClCompile>
     <ClCompile Include="menu\rml\CompactView.cpp">

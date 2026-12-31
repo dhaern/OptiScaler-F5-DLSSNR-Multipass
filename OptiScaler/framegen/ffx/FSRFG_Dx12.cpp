@@ -4,7 +4,6 @@
 #include <State.h>
 
 #include <hudfix/Hudfix_Dx12.h>
-#include <hooks/D3D12_Hooks.h>
 #include <menu/menu_overlay_dx.h>
 #include <misc/DeferredRelease.h>
 
@@ -1045,9 +1044,6 @@ bool FSRFG_Dx12::ReleaseSwapchain(HWND hwnd)
 
         if (_swapChainContext != nullptr)
         {
-            if (_swapChain)
-                D3D12Hooks::StopWoWBuffers(_swapChain, "chain-released");
-
             // Off the member before the destroy, like XeFG: the wrapped swapchain's last Release, which can run in
             // there, starts a teardown of its own while a swapchain context is set
             auto context = _swapChainContext;

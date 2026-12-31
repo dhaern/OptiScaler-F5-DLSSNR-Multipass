@@ -337,8 +337,6 @@ void LoadAsiPlugins(bool load)
                          row.version.empty() ? std::wstring() : std::format(L" (v{})", row.version));
                 registry.Upsert(std::move(row));
                 InitializeAsiModule(hMod, entry.path());
-                if (Plugins::EqualsNoCase(originalName, L"WoWDx12Buffers.asi"))
-                    D3D12Hooks::SetWoWBufferModule(hMod);
             }
             else
             {
@@ -2694,7 +2692,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         if (reshadeModule != nullptr)
             NtdllProxy::FreeLibrary_Ldr(reshadeModule);
 
-        D3D12Hooks::SetWoWBufferModule(nullptr);
         {
             std::lock_guard lock(_asiHandlesMutex);
             for (size_t i = 0; i < _asiHandles.size(); i++)

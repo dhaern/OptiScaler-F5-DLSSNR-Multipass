@@ -7,13 +7,18 @@
 #include <cstdio>
 #include <initializer_list>
 #include <new>
-#include "WoWDx12Buffers.h"
-#include "client.h"
-#include <dxcore.h>
+#include <dxgi1_4.h>
+#include <psapi.h>
+#include "../../plugin_sdk/optiscaler_d3d12_resources.h"
 
 namespace
 {
-using namespace wowbuf;
+using Method = OptiD3D12Method;
+constexpr auto Create = OptiD3D12_CreateCommittedResource, Resident = OptiD3D12_MakeResident, Evict = OptiD3D12_Evict,
+               Enqueue = OptiD3D12_EnqueueMakeResident, Priority = OptiD3D12_SetResidencyPriority,
+               Share = OptiD3D12_CreateSharedHandle, Properties = OptiD3D12_GetHeapProperties,
+               Count = OptiD3D12_MethodCount;
+constexpr UINT slot[] = { 27, 34, 35, 50, 46, 31, 14 };
 using Microsoft::WRL::ComPtr;
 constexpr UINT stride = 65536, perBlock = 16, blockSize = stride * perBlock;
 constexpr UINT64 headroom = 256ull << 20;
@@ -61,14 +66,15 @@ Block* current;
 UINT used;
 enum class State
 {
+    Idle,
     Verifying,
     AwaitOriginal,
     CheckingOriginal,
     Active,
-    Observing,
+    Draining,
     Off
 };
-std::atomic<State> state { State::Verifying };
+std::atomic<State> state { State::Idle };
 enum Outcome : UINT
 {
     Placed,
@@ -82,30 +88,58 @@ enum Outcome : UINT
 std::atomic<UINT64> lower[Outcomes] {}, upper[Outcomes] {};
 std::atomic<UINT64> liveHeaps, peakHeaps, livePlaced;
 std::atomic<Method> incompatible { Count };
-std::atomic_bool returned, probeReleased;
+std::atomic<UINT64> probesReleased, calls;
+std::atomic_bool returned;
 HRESULT operationHr, issueHr;
-std::atomic<const char*> issue;
+std::atomic<const char*> issue, refusal;
+std::atomic_bool queued;
 HANDLE changed;
-Coverage coverage;
-ID3D12Device* device; // Worker holds a temporary reference only for startup checks.
-IDXGIFactory4* factory;
+const OptiPluginApi* host;
+OptiPlugin* plugin;
+UINT_PTR imageBase, imageSize;
+OptiD3D12Coverage coverage;
+ID3D12Device* device; // Owned only through verification. Subsequent calls compare the canonical identity.
 IDXGIAdapter3* adapter;
-Client client {};
-UINT_PTR deviceKey;
+std::atomic<UINT_PTR> deviceKey;
 UINT deviceMismatch;
 bool untrackedHeap;
+D3D12_HEAP_FLAGS originalFlags;
+bool checkedProperties;
+
+bool DefaultHeap(const D3D12_HEAP_PROPERTIES& p)
+{
+    return p.Type == D3D12_HEAP_TYPE_DEFAULT && p.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN &&
+           p.MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN && p.CreationNodeMask == 1 && p.VisibleNodeMask == 1;
+}
+
+// A ticket keeps the call counted across the original API call, including after retirement starts.
+void EndCall()
+{
+    if (!--calls && (state == State::Draining || state == State::Off))
+        SetEvent(changed);
+}
+struct Call
+{
+    bool ticket = false;
+    Call() { ++calls; }
+    ~Call()
+    {
+        if (!ticket)
+            EndCall();
+    }
+};
 
 void Fail(const char* reason, HRESULT hr = E_FAIL)
 {
-    if (state.exchange(State::Off) != State::Off)
-    {
-        issueHr = hr;
-        issue.store(reason);
-        SetEvent(changed);
-    }
+    // Only the first failure publishes. The reason and HR become visible before Off.
+    static std::atomic_flag claimed;
+    if (claimed.test_and_set())
+        return;
+    issueHr = hr;
+    issue.store(reason, std::memory_order_release);
+    state = State::Off;
+    SetEvent(changed);
 }
-
-void WINAPI Stop(const char* reason) { Fail(reason, S_OK); }
 
 HRESULT Identity(IUnknown* object, UINT_PTR& key)
 {
@@ -170,24 +204,22 @@ template <class R> bool CheckResource(ID3D12Resource* resource, UINT_PTR identit
 
 void WINAPI ResourceDestroyed(void* context)
 {
-    if (context == &probeReleased)
+    if (context == &probesReleased)
     {
-        probeReleased.store(true);
+        ++probesReleased; // Process statistic only. An original probe can outlive several devices.
         return;
     }
     auto& entry = *static_cast<Slot*>(context);
     entry.identity.store(0);
-    const auto left = --livePlaced;
-    --entry.block->pending; // Last access to this generation.
-    if (!left && state.load() == State::Off)
+    --entry.block->pending; // Last access to the block, before reporting the generation drained.
+    if (!--livePlaced && (state == State::Off || state == State::Draining))
         SetEvent(changed);
 }
 
 void WINAPI HeapDestroyed(void* context)
 {
-    --liveHeaps;
     --static_cast<Block*>(context)->pending;
-    if (state.load() == State::Off)
+    if (!--liveHeaps && (state == State::Off || state == State::Draining))
         SetEvent(changed);
 }
 
@@ -230,7 +262,7 @@ bool Track(ID3D12Resource* resource, Slot* entry)
     }
     if (entry)
         entry->block = current;
-    const auto hr = Notify(resource, ResourceDestroyed, entry ? static_cast<void*>(entry) : &probeReleased);
+    const auto hr = Notify(resource, ResourceDestroyed, entry ? static_cast<void*>(entry) : &probesReleased);
     if (hr != S_OK)
     {
         Fail("resource-notifier", hr);
@@ -263,7 +295,7 @@ bool Memory(UINT64 extra, Outcome& fallback)
     return true;
 }
 
-// Each placed resource holds its own reference per ID3D12Device::CreateHeap. Harness Release isn't death.
+// Placed resources keep the heap alive after we drop the open-block reference.
 void Retire()
 {
     if (!opened)
@@ -334,8 +366,8 @@ bool ValidBuffer(ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc)
            got.Layout == desc.Layout && got.Flags == desc.Flags;
 }
 
-bool Place(ID3D12Device* d, const D3D12_HEAP_PROPERTIES& props, const D3D12_RESOURCE_DESC& desc, REFIID iid, void** out,
-           HRESULT* result, Outcome& fallback)
+bool Place(ID3D12Device* d, const D3D12_HEAP_PROPERTIES& props, const D3D12_RESOURCE_DESC& desc, ID3D12Resource** out,
+           Outcome& fallback)
 {
     if (state.load() != State::Active)
         return false;
@@ -357,8 +389,8 @@ bool Place(ID3D12Device* d, const D3D12_HEAP_PROPERTIES& props, const D3D12_RESO
     }
     auto& entry = current->slots[used++]; // Never reuse a region, even if the request eventually falls back.
     ComPtr<ID3D12Resource> resource;
-    const auto hr = d->CreatePlacedResource(opened, offset, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, iid,
-                                            reinterpret_cast<void**>(resource.GetAddressOf()));
+    const auto hr =
+        d->CreatePlacedResource(opened, offset, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
     if (hr != S_OK || !resource)
     {
         Fail("create-placed", hr);
@@ -368,6 +400,18 @@ bool Place(ID3D12Device* d, const D3D12_HEAP_PROPERTIES& props, const D3D12_RESO
     {
         Fail("placed-contract");
         return false;
+    }
+    if (!checkedProperties)
+    {
+        D3D12_HEAP_FLAGS actual {};
+        D3D12_HEAP_PROPERTIES properties {};
+        const HRESULT query = resource->GetHeapProperties(&properties, &actual);
+        if (query != S_OK || !DefaultHeap(properties) || actual != originalFlags)
+        {
+            Fail("placed-properties", query);
+            return false;
+        }
+        checkedProperties = true;
     }
     if (!Track(resource.Get(), &entry))
         return false;
@@ -382,375 +426,173 @@ bool Place(ID3D12Device* d, const D3D12_HEAP_PROPERTIES& props, const D3D12_RESO
     // Final admission point. Off wins before this load; after it, the resource remains watched until destruction.
     if (state.load() != State::Active)
         return false;
-    *result = hr;
     *out = resource.Detach();
     return true;
 }
 
-// GpuMemScope calls beginCreate/created synchronously for the outermost call only.
-thread_local D3D12_RESOURCE_DESC probeDesc;
-namespace passive
+enum Ticket : uintptr_t
 {
-struct Site
-{
-    std::atomic<DWORD> rva;
-    std::atomic<UINT64> lo, hi, skipped, uses[Count];
-    std::atomic_uint tracked, destroyed;
+    Probe = 1,
+    Fallback
 };
-struct Sample
+
+ID3D12Resource* WINAPI BeginCreate(const OptiD3D12Create* request, uintptr_t* ticket)
 {
-    Site* site;
-    Sample* next;
-    std::atomic<UINT_PTR> identity;
-};
-struct Cohort
-{
-    Site sites[32];
-    Sample samples[16384];
-    std::atomic<Sample*> heads[4096];
-    std::atomic<UINT64> claims, excessSites, uncertain, examined[Count];
-    std::atomic_uint pending, live, failed;
-
-    auto& Head(UINT_PTR key) { return heads[((key >> 4) ^ (key >> 21)) % _countof(heads)]; }
-
-    void Leave()
-    {
-        if (!--pending && state.load() == State::Off)
-            SetEvent(changed);
-    }
-
-    bool Enter()
-    {
-        if (state.load() != State::Observing)
-            return false;
-        ++pending;
-        if (state.load() == State::Observing)
-            return true;
-        Leave();
-        return false;
-    }
-};
-// Only an unknown build gets this bounded storage. Nodes and callback addresses survive cancellation.
-std::atomic<Cohort*> cohort {};
-thread_local Sample* pending;
-
-Ticket Begin(DWORD rva, const D3D12_RESOURCE_DESC& desc)
-{
-    auto& c = *cohort.load();
-    if (!c.Enter())
-        return Original;
-    for (auto& site : c.sites)
-    {
-        auto key = site.rva.load();
-        if (!key && site.rva.compare_exchange_strong(key, rva))
-            key = rva;
-        if (key != rva)
-            continue;
-        ++(desc.Width <= 32768 ? site.lo : site.hi);
-        const auto i = c.claims.fetch_add(1);
-        if (i >= _countof(c.samples))
-        {
-            ++site.skipped;
-            c.Leave();
-            return Original;
-        }
-        pending = &c.samples[i];
-        pending->site = &site;
-        probeDesc = desc;
-        return Fallback; // Original call, plus the existing post-call callback. Never a Probe or Delivered ticket.
-    }
-    ++c.excessSites;
-    c.Leave();
-    return Original;
-}
-
-void WINAPI Destroyed(void* context)
-{
-    auto& sample = *static_cast<Sample*>(context);
-    sample.identity.store(0);
-    ++sample.site->destroyed;
-    if (!--cohort.load()->live && state.load() == State::Off)
-        SetEvent(changed);
-}
-
-void Created(HRESULT hr, ID3D12Resource* resource)
-{
-    auto& c = *cohort.load();
-    auto* sample = pending;
-    UINT_PTR key = 0;
-    if (hr != S_OK || !resource)
-        Fail("observed-original-create", hr);
-    else if (!ValidBuffer(resource, probeDesc) || !ResourceKey(resource, key))
-        Fail("observed-contract-identity-or-coverage");
-    else if (const auto notify = Notify(resource, Destroyed, sample); notify != S_OK)
-        Fail("observed-notifier", notify);
-    else
-    {
-        // The original reference is still held by the caller. Publish once, never recycle the node.
-        ++c.live;
-        ++sample->site->tracked;
-        sample->identity.store(key);
-        auto& head = c.Head(key);
-        sample->next = head.load();
-        while (!head.compare_exchange_weak(sample->next, sample))
-        {
-        }
-    }
-    if (!sample->identity.load())
-        ++c.failed;
-    c.Leave();
-    if (sample == c.samples || sample == c.samples + _countof(c.samples) - 1)
-        SetEvent(changed);
-}
-
-void Use(Cohort& c, Method k, UINT_PTR key)
-{
-    if (!key)
-    {
-        if (++c.uncertain == 1)
-            SetEvent(changed);
-        return;
-    }
-    for (auto* sample = c.Head(key).load(); sample; sample = sample->next)
-        if (sample->identity.load() == key)
-        {
-            if (++sample->site->uses[k] == 1)
-                SetEvent(changed);
-            return;
-        }
-}
-
-void Summary(FILE* log, const Cohort& c)
-{
-    fprintf(log,
-            " mode=passive candidates=%llu missed_rva_limit=%llu pending=%u failed=%u uncertain=%llu live_at_cut=%u\n",
-            c.claims.load() + c.excessSites.load(), c.excessSites.load(), c.pending.load(), c.failed.load(),
-            c.uncertain.load(), c.live.load());
-    fprintf(log, "examined_while_live");
-    for (UINT i = Resident; i < Count; ++i)
-        fprintf(log, " %s=%llu", names[i], c.examined[i].load());
-    fputc('\n', log);
-    for (const auto& site : c.sites)
-    {
-        const auto rva = site.rva.load();
-        if (!rva)
-            continue;
-        const auto dead = site.destroyed.load(), tracked = site.tracked.load();
-        fprintf(log, "candidate_rva=0x%lX lo=%llu hi=%llu skipped=%llu notified=%u destroyed=%u censored=%u", rva,
-                site.lo.load(), site.hi.load(), site.skipped.load(), tracked, dead, tracked - dead);
-        for (UINT i = Resident; i < Count; ++i)
-            fprintf(log, " %s=%llu", names[i], site.uses[i].load());
-        fputc('\n', log);
-    }
-    fflush(log);
-}
-} // namespace passive
-
-Ticket WINAPI BeginCreate(UINT_PTR caller, ID3D12Device* d, const D3D12_HEAP_PROPERTIES* h, D3D12_HEAP_FLAGS flags,
-                          const D3D12_RESOURCE_DESC* r, D3D12_RESOURCE_STATES initial, const D3D12_CLEAR_VALUE* clear,
-                          REFIID iid, void** out, HRESULT* result)
-{
-    auto phase = state.load();
-    if (phase == State::Off || phase == State::Verifying)
-        return Original;
-    const auto rva = caller - client.base;
-    if ((client.rva ? rva != client.rva : (!rva || rva >= client.image)) || !h || !r || !out || clear ||
-        flags != D3D12_HEAP_FLAG_CREATE_NOT_ZEROED || initial != D3D12_RESOURCE_STATE_COMMON ||
-        h->Type != D3D12_HEAP_TYPE_DEFAULT || h->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_UNKNOWN ||
-        h->MemoryPoolPreference != D3D12_MEMORY_POOL_UNKNOWN || h->CreationNodeMask != 1 || h->VisibleNodeMask != 1 ||
+    const auto& [d, caller, h, flags, r, initial, clear] = *request;
+    if (caller < imageBase || caller - imageBase >= imageSize || !h || !r || clear ||
+        flags != D3D12_HEAP_FLAG_CREATE_NOT_ZEROED || initial != D3D12_RESOURCE_STATE_COMMON || !DefaultHeap(*h) ||
         r->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || r->Width <= 16384 || r->Width >= 65536 || r->Alignment ||
         r->Height != 1 || r->DepthOrArraySize != 1 || r->MipLevels != 1 || r->Format != DXGI_FORMAT_UNKNOWN ||
         r->SampleDesc.Count != 1 || r->SampleDesc.Quality || r->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
-        r->Flags != D3D12_RESOURCE_FLAG_NONE || iid != __uuidof(ID3D12Resource))
-        return Original;
-    if (d != device || Address(d, Create) != coverage.target[Create])
+        r->Flags != D3D12_RESOURCE_FLAG_NONE)
+        return nullptr;
+
+    Call call;
+    auto phase = state.load();
+    if (phase != State::AwaitOriginal && phase != State::CheckingOriginal && phase != State::Active)
+        return nullptr;
+    UINT_PTR key = 0;
+    if (UINT_PTR(d) != deviceKey && (Identity(d, key) != S_OK || key != deviceKey))
+        return nullptr; // An auxiliary device is not a change of presenter.
+    if (Address(d, Create) != coverage.target[Create])
     {
-        Fail("device-changed");
-        return Original;
+        Fail("creation-coverage");
+        return nullptr;
     }
-    if (!client.rva)
-        return passive::Begin(DWORD(rva), *r);
     auto& band = r->Width <= 32768 ? lower : upper;
     if (phase == State::AwaitOriginal && state.compare_exchange_strong(phase, State::CheckingOriginal))
     {
-        probeDesc = *r;
         ++band[Checking];
-        return Probe;
+        *ticket = Probe;
+        call.ticket = true;
+        return nullptr;
     }
-    if (phase != State::Active)
+    Outcome fallback = Checking;
+    if (phase == State::Active)
     {
-        ++band[phase == State::Off ? Stopped : Checking];
-        return Fallback;
+        fallback = Contention;
+        if (TryAcquireSRWLockExclusive(&writer))
+        {
+            fallback = Stopped;
+            ID3D12Resource* resource = nullptr;
+            const bool hit = Place(d, *h, *r, &resource, fallback);
+            ReleaseSRWLockExclusive(&writer);
+            if (hit)
+            {
+                if (++band[Placed] == 1)
+                    SetEvent(changed);
+                return resource;
+            }
+        }
     }
-    if (!TryAcquireSRWLockExclusive(&writer))
-    {
-        ++band[Contention];
-        return Fallback;
-    }
-    Outcome fallback = Stopped;
-    const bool hit = Place(d, *h, *r, iid, out, result, fallback);
-    const auto count = ++band[hit ? Placed : fallback];
-    if (hit && count == 1)
-        SetEvent(changed);
-    if (state.load() == State::Off)
-        Retire();
-    ReleaseSRWLockExclusive(&writer);
-    return hit ? Delivered : Fallback;
+    ++band[fallback];
+    *ticket = Fallback;
+    call.ticket = true;
+    return nullptr;
 }
 
-void WINAPI Created(Ticket ticket, ID3D12Device* d, HRESULT hr, ID3D12Resource* resource)
+void WINAPI Created(const OptiD3D12Create* request, uintptr_t ticket, HRESULT hr, ID3D12Resource* resource)
 {
-    if (!client.rva)
-        return passive::Created(hr, resource);
-    if (hr != S_OK || !resource)
+    // Only the probe verifies the original contract. A failed fallback is the game's own result and must not
+    // disable the allocator.
+    if (ticket == Probe)
     {
-        Fail("original-create", hr);
-        return;
+        if (hr != S_OK || !resource)
+            Fail("original-create", hr);
+        else if (state.load() == State::CheckingOriginal)
+        {
+            D3D12_HEAP_PROPERTIES properties {};
+            const HRESULT query = resource->GetHeapProperties(&properties, &originalFlags);
+            const HRESULT removed = request->device->GetDeviceRemovedReason();
+            if (query != S_OK || !DefaultHeap(properties) || !ValidBuffer(resource, *request->desc))
+                Fail("original-contract", query);
+            else if (removed != S_OK)
+                Fail("device-removed", removed);
+            else if (Track(resource, nullptr))
+            {
+                auto checking = State::CheckingOriginal;
+                if (state.compare_exchange_strong(checking, State::Active))
+                    SetEvent(changed);
+            }
+        }
     }
-    if (ticket != Probe || state.load() != State::CheckingOriginal)
-        return;
-    if (!ValidBuffer(resource, probeDesc))
-        return Fail("original-contract");
-    if (!Track(resource, nullptr))
-        return;
-    const HRESULT removed = d->GetDeviceRemovedReason();
-    if (removed != S_OK)
-    {
-        Fail("device-removed", removed);
-        return;
-    }
-    auto checking = State::CheckingOriginal;
-    if (state.compare_exchange_strong(checking, State::Active))
-        SetEvent(changed);
+    EndCall();
 }
 
-UINT WINAPI Observe(Method k, UINT count, ID3D12Pageable* const* list, ID3D12DeviceChild* one)
+uintptr_t WINAPI Observe(Method k, UINT count, ID3D12Pageable* const* list, ID3D12DeviceChild* one)
 {
-    auto* samples = passive::cohort.load();
-    if (samples ? (!samples->live.load() || !samples->Enter()) : !livePlaced.load())
+    if (!livePlaced.load())
         return 0;
-    if (samples)
-        samples->examined[k] += count;
-    const bool scalar = k == Share || k == Properties;
+    Call call;
     for (UINT j = 0; j < count; ++j)
     {
-        auto* object = scalar ? one : list ? list[j] : nullptr;
+        auto* object = (k == Share || k == Properties) ? one : list ? list[j] : nullptr;
         ComPtr<IUnknown> identity;
         const auto hr = object ? object->QueryInterface(IID_PPV_ARGS(&identity)) : E_POINTER;
-        const auto key = hr == S_OK ? UINT_PTR(identity.Get()) : 0;
-        if (samples)
+        if (hr == S_OK && identity)
         {
-            passive::Use(*samples, k, key);
-            continue;
+            if (!Tracked(UINT_PTR(identity.Get())))
+                continue;
+            if (k == Properties)
+            {
+                call.ticket = true;
+                return 1;
+            }
         }
-        if (key && !Tracked(key))
-            continue;
         Method none = Count;
         const bool first = incompatible.compare_exchange_strong(none, k);
-        Fail(key ? "incompatible-use" : "uncertain-com-identity", key ? E_PENDING : hr);
-        return first ? 1u : 2u; // No per-object token crosses the original call.
+        Fail(identity ? "incompatible-use" : "uncertain-com-identity", identity ? E_PENDING : hr);
+        call.ticket = true;
+        return first ? 2 : 3;
     }
-    if (samples)
-        samples->Leave();
     return 0;
 }
 
-void WINAPI Finish(HRESULT hr)
+void WINAPI Finish(Method method, uintptr_t ticket, HRESULT hr, const D3D12_HEAP_PROPERTIES* props,
+                   const D3D12_HEAP_FLAGS* flags)
 {
-    operationHr = hr;
-    returned.store(true);
-    SetEvent(changed);
-}
-
-const char* CheckAdapter(FILE* log)
-{
-    const auto luid = device->GetAdapterLuid();
-    DXGI_ADAPTER_DESC1 desc {};
-    if (FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) || !adapter ||
-        FAILED(adapter->GetDesc1(&desc)) || desc.AdapterLuid.HighPart != luid.HighPart ||
-        desc.AdapterLuid.LowPart != luid.LowPart ||
-        (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE)))
-        return "adapter-unavailable-or-remote";
-
-    // The host can override DXGI vendor, device and name. Verify the physical adapter on the same LUID.
-    ComPtr<IDXCoreAdapterFactory> adapters;
-    ComPtr<IDXCoreAdapter> gpu;
-    DXCoreHardwareID id {};
-    bool hardware = false, integrated = true;
-    using P = DXCoreAdapterProperty;
-    if (FAILED(DXCoreCreateAdapterFactory(IID_PPV_ARGS(&adapters))) ||
-        FAILED(adapters->GetAdapterByLuid(luid, IID_PPV_ARGS(&gpu))) || FAILED(gpu->GetProperty(P::HardwareID, &id)) ||
-        FAILED(gpu->GetProperty(P::IsHardware, &hardware)) || FAILED(gpu->GetProperty(P::IsIntegrated, &integrated)))
-        return "hardware-identity-unavailable";
-    UINT64 driver = 0;
-    gpu->GetProperty(P::DriverVersion, &driver);
-    const auto core = GetModuleHandleW(L"D3D12Core.dll");
-    const auto* sdk = core ? reinterpret_cast<const UINT*>(GetProcAddress(core, "D3D12SDKVersion")) : nullptr;
-    fprintf(log, "adapter=%04X:%04X luid=%08lX:%08lX driver=%u.%u.%u.%u core_module_sdk=%u hardware=%d integrated=%d\n",
-            id.vendorID, id.deviceID, DWORD(luid.HighPart), luid.LowPart, UINT(driver >> 48),
-            UINT(driver >> 32) & 65535, UINT(driver >> 16) & 65535, UINT(driver) & 65535, sdk ? *sdk : 0, hardware,
-            integrated);
-    if (!hardware || integrated || id.vendorID != 0x1002 || id.vendorID != desc.VendorId ||
-        id.deviceID != desc.DeviceId)
-        return "not-dedicated-amd-or-identity-mismatch";
-    D3D12_FEATURE_DATA_ARCHITECTURE1 arch {};
-    D3D12_FEATURE_DATA_D3D12_OPTIONS options {};
-    if (device->GetNodeCount() != 1 ||
-        device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch)) != S_OK || arch.UMA ||
-        device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)) != S_OK ||
-        options.ResourceHeapTier != D3D12_RESOURCE_HEAP_TIER_2)
-        return "unsupported-node-uma-or-tier";
-    DXGI_QUERY_VIDEO_MEMORY_INFO info {};
-    if (adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info) != S_OK || !info.Budget)
-        return "local-budget-unavailable";
-    char model[256] {};
-    size_t bytes = 0;
-    const bool known = id.deviceID == 0x73BF && SUCCEEDED(gpu->GetPropertySize(P::DriverDescription, &bytes)) &&
-                       bytes && bytes < sizeof(model) &&
-                       SUCCEEDED(gpu->GetProperty(P::DriverDescription, bytes, model)) && strstr(model, "6900 XT");
-    if (!known)
-        if (const auto* error = CheckExperimentalAMD())
-            return error;
-    fprintf(log, "gpu_policy=%s tier=2 nodes=1 uma=0 local_budget=%llu\n", known ? "validated" : "experimental",
-            info.Budget);
-    return nullptr;
+    if (method == Properties && ticket == 1)
+    {
+        if (hr != S_OK || (props && !DefaultHeap(*props)) || (flags && *flags != originalFlags))
+            Fail("heap-properties", hr);
+    }
+    else if (ticket == 2)
+    {
+        operationHr = hr;
+        returned.store(true);
+        SetEvent(changed);
+    }
+    EndCall();
 }
 
 void Verify(FILE* log)
 {
-    if (const auto* error = ReadClient(client))
-        return Fail(error);
-    fprintf(log, "client=%s bytes=%lu image=%lu sha256=%s profile=%s rva=0x%lX\n", client.version, client.bytes,
-            client.image, client.sha, client.rva ? "matched" : "unreviewed", client.rva);
-    const auto removed = device->GetDeviceRemovedReason();
+    const HRESULT removed = device->GetDeviceRemovedReason();
     if (removed != S_OK)
         return Fail("device-removed", removed);
-    if (const auto* error = CheckAdapter(log))
-        return Fail(error);
-    if (Identity(device, deviceKey) != S_OK || !deviceKey)
-        return Fail("device-identity");
+    if (device->GetNodeCount() != 1)
+        return Fail("multiple-nodes");
     CheckDeviceMethods();
-    fprintf(log, "coverage=0x%X existing=%ld extra=%ld device_mismatch=0x%X\n", coverage.installed, coverage.existing,
-            coverage.extra, deviceMismatch);
-    if (deviceMismatch || coverage.installed != (1u << Count) - 1 || coverage.existing || coverage.extra)
+    fprintf(log, "coverage=0x%X device_mismatch=0x%X\n", coverage.installed, deviceMismatch);
+    if (deviceMismatch || coverage.installed != (1u << Count) - 1)
         return Fail("hook-coverage");
-    if (!client.rva)
-    {
-        auto* samples = new (std::nothrow) passive::Cohort {};
-        if (!samples)
-            return Fail("observation-storage");
-        fprintf(log,
-                "passive reason=unreviewed-build scope=Wow.exe:CreateCommittedResource original_only=1 "
-                "rva_limit=%zu sample_limit=%zu filter=DEFAULT,NOT_ZEROED,COMMON,BUFFER,ROW_MAJOR,"
-                "alignment:0,nodes:1/1,sample:1/0,flags:0,no_clear,IID_ID3D12Resource "
-                "lo=(16384,32768] hi=(32768,65536) uses=matched_elements_not_results\n",
-                _countof(samples->sites), _countof(samples->samples));
-        passive::cohort.store(samples);
-    }
+    const auto luid = device->GetAdapterLuid();
+    ComPtr<IDXGIFactory4> factory;
+    auto hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (FAILED(hr))
+        return Fail("dxgi-factory", hr);
+    hr = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+    if (FAILED(hr) || !adapter)
+        return Fail("adapter-by-luid", hr);
+    DXGI_QUERY_VIDEO_MEMORY_INFO info {};
+    hr = adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+    if (hr != S_OK || !info.Budget)
+        return Fail("local-budget-unavailable", hr);
+    fprintf(log, "luid=%08lX:%08lX local_budget=%llu\n", DWORD(luid.HighPart), luid.LowPart, info.Budget);
     if (fflush(log) || ferror(log))
         return Fail("log-unwritable");
     auto verifying = State::Verifying;
-    state.compare_exchange_strong(verifying, client.rva ? State::AwaitOriginal : State::Observing);
+    state.compare_exchange_strong(verifying, State::AwaitOriginal);
 }
 
 void Summary(FILE* log, const char* status)
@@ -758,9 +600,7 @@ void Summary(FILE* log, const char* status)
     constexpr const char* labels[] = { "placed", "checking", "budget", "contention", "metadata", "stopped" };
     static_assert(_countof(labels) == Outcomes);
     UINT64 loTotal = 0, hiTotal = 0;
-    fprintf(log, "ms=%llu state=%s hooks=0x%X version=3", GetTickCount64(), status, coverage.installed);
-    if (const auto* samples = passive::cohort.load())
-        return passive::Summary(log, *samples);
+    fprintf(log, "ms=%llu state=%s hooks=0x%X", GetTickCount64(), status, coverage.installed);
     for (UINT i = 0; i < Outcomes; ++i)
     {
         const auto lo = lower[i].load(), hi = upper[i].load();
@@ -770,127 +610,196 @@ void Summary(FILE* log, const char* status)
     }
     fprintf(log,
             " eligible=%llu lo_eligible=%llu hi_eligible=%llu blocks_live=%llu blocks_peak=%llu "
-            "resources_live=%llu probe_released=%d\n",
+            "resources_live=%llu probes_released=%llu\n",
             loTotal + hiTotal, loTotal, hiTotal, liveHeaps.load(), peakHeaps.load(), livePlaced.load(),
-            int(probeReleased.load()));
+            probesReleased.load());
     fflush(log);
 }
 
 DWORD WINAPI Worker(void*)
 {
     wchar_t dir[MAX_PATH + 1], path[MAX_PATH + 64];
-    const DWORD n = GetTempPathW(MAX_PATH + 1, dir);
+    const DWORD n = GetTempPathW(_countof(dir), dir);
     FILE* log = nullptr;
-    if (n && n <= MAX_PATH && swprintf_s(path, L"%sWoWDx12Buffers-%lu.log", dir, GetCurrentProcessId()) > 0)
+    if (n && n < _countof(dir) && swprintf_s(path, L"%sWoWDx12Buffers-%lu.log", dir, GetCurrentProcessId()) > 0)
         log = _wfsopen(path, L"wb", _SH_DENYWR);
-    if (log)
+    if (!log)
     {
-        Summary(log, "verifying");
-        if (!ferror(log))
-            Verify(log);
-        else
-            Fail("log-unwritable");
-    }
-    else
-    {
+        host->Log(plugin, OptiLog_Error, "Cannot open the buffer allocator log");
         Fail("cannot-open-log");
-        OutputDebugStringA("WoWDx12Buffers: cannot open log; inactive\n");
-    }
-    factory->Release();
-    device->Release();
-    while (!issue.load())
-    {
-        const auto phase = state.load();
-        if (phase != State::Off)
-        {
-            Summary(log, phase == State::Observing ? "observing" : phase == State::Active ? "armed" : "await-original");
-            if (ferror(log))
-            {
-                Fail("log-unwritable");
-                continue;
-            }
-        }
-        WaitForSingleObject(changed, 30000);
     }
 
-    // Only this worker may wait for an in-flight writer. A later writer sees Off before using the adapter.
-    AcquireSRWLockExclusive(&writer);
-    Retire();
-    ReleaseSRWLockExclusive(&writer);
-    if (adapter)
-        adapter->Release();
-    if (!log)
-        return 0;
-    fprintf(log, "stop=%s", issue.load());
-    if (issueHr != E_PENDING)
-        fprintf(log, " hr=0x%08lX", DWORD(issueHr));
-    fprintf(log, " untracked_heap=%d\n", int(untrackedHeap));
-    Summary(log, "off");
-    if (const auto* samples = passive::cohort.load())
-    {
-        // Stop closes passive admission. Only this worker drains earlier calls and notifications, never the game.
-        const auto deadline = GetTickCount64() + 1000;
-        while (samples->pending.load() || samples->live.load())
-        {
-            const auto now = GetTickCount64();
-            if (now >= deadline || WaitForSingleObject(changed, DWORD(deadline - now)) != WAIT_OBJECT_0)
-                break;
-        }
-        fprintf(log, "use_coverage=until-stop drain_limit_ms=1000\n");
-        Summary(log, samples->pending.load() || samples->live.load() ? "censored" : "passive-closed");
-        fclose(log);
-        return 0;
-    }
+    const char* last = nullptr;
     bool reported = false;
     for (;;)
     {
-        const bool drained = livePlaced.load() == 0 && liveHeaps.load() == UINT64(untrackedHeap);
-        const auto method = incompatible.load();
-        if (!reported && method != Count && returned.load())
+        if (queued.exchange(false))
         {
-            fprintf(log, "incompatible=%s hr=0x%08lX\n", names[method], DWORD(operationHr));
-            fflush(log);
-            reported = true;
+            if (state == State::Verifying)
+                Verify(log);
+            device->Release(); // The worker borrows one reference only for verification.
         }
-        if (drained && (method == Count || reported))
-            break;
-        WaitForSingleObject(changed, INFINITE);
+        const auto reason = refusal.load();
+        if (reason != last && reason && log)
+        {
+            fprintf(log, "suspended=%s\n", reason);
+            fflush(log);
+        }
+        last = reason;
+        const auto phase = state.load();
+        if (phase == State::Off || phase == State::Draining)
+        {
+            // Only the worker waits on the allocator. Calls include tickets crossing an original D3D12 call.
+            AcquireSRWLockExclusive(&writer);
+            Retire();
+            ReleaseSRWLockExclusive(&writer);
+            const bool drained =
+                !livePlaced.load() && liveHeaps.load() == UINT64(untrackedHeap) && !calls.load() && !queued.load();
+            const auto failed = issue.load();
+            if (!reported && failed && log)
+            {
+                fprintf(log, "stop=%s hr=0x%08lX\n", failed, DWORD(issueHr));
+                Summary(log, "off");
+                reported = true;
+            }
+            if (returned.exchange(false) && log)
+            {
+                fprintf(log, "incompatible=%s hr=0x%08lX\n", names[incompatible.load()], DWORD(operationHr));
+                fflush(log);
+            }
+            if (drained)
+            {
+                if (adapter)
+                {
+                    adapter->Release();
+                    adapter = nullptr;
+                }
+                if (log)
+                    Summary(log, "drained");
+                deviceKey = 0;
+                auto draining = State::Draining;
+                if (!state.compare_exchange_strong(draining, State::Idle))
+                {
+                    if (log)
+                        fclose(log);
+                    return 0;
+                }
+            }
+        }
+        else if (phase == State::Active || phase == State::AwaitOriginal || phase == State::CheckingOriginal)
+        {
+            Summary(log, phase == State::Active ? "armed" : "await-original");
+            if (ferror(log))
+                Fail("log-unwritable");
+        }
+        WaitForSingleObject(changed, state == State::Idle ? INFINITE : 30000);
     }
-    Summary(log, "closed");
-    fclose(log);
-    return 0;
 }
 
-BOOL WINAPI Start(ID3D12Device* d, IDXGISwapChain* chain, const Coverage* installed, const void* owner)
+void Wake()
 {
-    HMODULE module;
-    constexpr DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN;
-    if (!GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(&Worker), &module) ||
-        !GetModuleHandleExW(flags, static_cast<LPCWSTR>(owner), &module) ||
-        FAILED(chain->GetParent(IID_PPV_ARGS(&factory))))
-        return FALSE;
+    // Called only after init succeeds and the host has pinned the callbacks' module.
+    static std::atomic_flag started;
+    if (!started.test_and_set())
+    {
+        if (HANDLE thread = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr))
+            CloseHandle(thread);
+        else
+        {
+            state = State::Off;
+            host->Log(plugin, OptiLog_Error, "Could not start the allocator worker");
+            if (queued.exchange(false))
+                device->Release();
+            return;
+        }
+    }
+    SetEvent(changed);
+}
+
+void WINAPI Suspend(IUnknown* releasing, const char* reason)
+{
+    Call call;
+    if (releasing && UINT_PTR(releasing) != deviceKey)
+        return;
+    auto phase = state.load();
+    while (phase != State::Off && phase != State::Idle && phase != State::Draining)
+        if (state.compare_exchange_weak(phase, State::Draining))
+            break;
+    if (refusal.exchange(reason) != reason)
+    {
+        host->Log(plugin, OptiLog_Warn, reason);
+        Wake();
+    }
+}
+
+void WINAPI OnDevice(ID3D12Device* d, const OptiD3D12Coverage* installed)
+{
+    if (state == State::Off || state == State::Draining)
+        return;
+    Call call;
+    auto phase = state.load();
+    if (phase == State::Off || phase == State::Draining)
+        return;
+    if (!installed || installed->size != sizeof(*installed) || installed->version != OPTI_D3D12_RESOURCES_VERSION)
+        return Suspend(nullptr, "coverage-abi-mismatch");
+    UINT_PTR key = 0;
+    if (phase != State::Idle && UINT_PTR(d) == deviceKey)
+        return;
+    if (Identity(d, key) != S_OK || !key)
+        return Suspend(nullptr, "device-identity");
+    if (phase != State::Idle)
+    {
+        if (deviceKey && deviceKey != key)
+            Suspend(nullptr, "device-changed");
+        return;
+    }
+    if (!state.compare_exchange_strong(phase, State::Verifying))
+        return;
+    refusal = nullptr;
+    deviceKey = key;
     device = d;
     device->AddRef();
     coverage = *installed;
-    // This one event, like the callback cookies, has process lifetime once startup succeeds.
-    changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (changed)
-    {
-        if (HANDLE thread = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr))
-        {
-            CloseHandle(thread);
-            return TRUE;
-        }
-        CloseHandle(changed);
-    }
-    factory->Release();
-    device->Release();
-    return FALSE;
+    deviceMismatch = 0;
+    checkedProperties = false;
+    queued = true;
+    Wake();
 }
+
+constexpr OptiD3D12Callbacks callbacks {
+    sizeof(OptiD3D12Callbacks), OPTI_D3D12_RESOURCES_VERSION, OnDevice, Suspend, BeginCreate, Created, Observe, Finish
+};
 } // namespace
 
-extern "C" __declspec(dllexport) const wowbuf::Api* WINAPI WoWDx12BuffersApi()
+extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* handle)
 {
-    static constexpr wowbuf::Api api { Start, Stop, BeginCreate, Created, Observe, Finish };
-    return &api;
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, _countof(path));
+    if (!length || length >= _countof(path))
+        return false;
+    const auto* slash = wcsrchr(path, L'\\');
+    if (!slash || _wcsicmp(slash + 1, L"Wow.exe") != 0)
+        return false;
+    if (!api || api->version < 4 || !OPTI_API_HAS(api, RegisterD3D12Resources) || !OPTI_API_HAS(api, Log))
+    {
+        if (OPTI_API_HAS(api, Log))
+            api->Log(handle, OptiLog_Warn, "Requires the D3D12 resource callbacks in plugin API v4");
+        return false;
+    }
+    MODULEINFO info {};
+    if (!GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(nullptr), &info, sizeof(info)) || !info.SizeOfImage)
+        return false;
+    imageBase = UINT_PTR(info.lpBaseOfDll);
+    imageSize = info.SizeOfImage;
+    host = api;
+    plugin = handle;
+    changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!changed || !host->RegisterD3D12Resources(plugin, &callbacks))
+    {
+        if (changed)
+            CloseHandle(changed);
+        host->Log(plugin, OptiLog_Warn, "D3D12 resource registration failed or already in use");
+        return false;
+    }
+    return true;
 }

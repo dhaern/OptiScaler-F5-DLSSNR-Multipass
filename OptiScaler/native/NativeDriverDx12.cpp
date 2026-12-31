@@ -13,7 +13,7 @@
 #include <dlssnr/DlssNr_NativeMode.h>
 #include <framegen/FGOutput.h>
 #include <framegen/xefg/XeFG_ShownRate.h>
-#include <hooks/D3D12_Hooks.h>
+#include <plugins/D3D12Resources.h>
 
 #include <menu/menu_overlay_dx.h>
 #include <resource_tracking/GenericDepth_Dx12.h>
@@ -161,7 +161,7 @@ void OnPresent(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, ID3D12Devic
     if (State::Instance().swapchainInteropApi != SwapchainInteropApi::None)
     {
         if (swapChain == State::Instance().currentRealSwapchain || swapChain == State::Instance().currentFGSwapchain)
-            D3D12Hooks::StopWoWBuffers(nullptr, "interop");
+            D3D12Resources::Retire("interop");
         return;
     }
 
@@ -170,14 +170,11 @@ void OnPresent(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, ID3D12Devic
     if (g_fgDriven.load() && presents - g_menuPresentsAtFg.load() <= kFgPresentGrace)
         return;
 
-    D3D12Hooks::PresentWoWBuffers(swapChain, device, nullptr);
+    D3D12Resources::Present(swapChain, queue, false);
     std::unique_lock lock(g_runMutex, std::try_to_lock);
 
     if (!lock.owns_lock())
-    {
-        D3D12Hooks::StopWoWBuffers(swapChain, "missed-present");
         return;
-    }
 
     g_fgDriven = false;
     native::LogFpsAfterChange(g_fps, true, true);
@@ -190,7 +187,7 @@ void OnFGPresent(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, ID3D12Dev
     g_menuPresentsAtFg = g_menuPresents.load();
     g_fgDriven = true;
 
-    D3D12Hooks::PresentWoWBuffers(swapChain, device, queue);
+    D3D12Resources::Present(swapChain, queue, true);
     std::lock_guard lock(g_runMutex);
     native::LogFpsAfterChange(g_fps, true, true);
     GenericDepthDx12::OnPresent(swapChain);

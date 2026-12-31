@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "PluginApi.h"
+#include "D3D12Resources.h"
 
 #include "Config.h"
 #include "menu/menu_common.h"
@@ -34,6 +35,7 @@ struct OptiPlugin
 
     // Registered during OptiPluginInit, kept only when it accepts the API (like its tabs)
     std::vector<Provider> pendingProviders;
+    OptiD3D12Callbacks resources {};
 };
 
 namespace
@@ -501,6 +503,18 @@ bool Api_RegisterProvider(OptiPlugin* plugin, const char* name, OptiProviderKind
     return CustomProviders::Register(name, (CustomProviders::Kind) kind, getProc, userData);
 }
 
+bool Api_RegisterD3D12Resources(OptiPlugin* plugin, const OptiD3D12Callbacks* callbacks)
+{
+    if (!plugin || !OptiD3D12ValidCallbacks(callbacks))
+        return false;
+    std::lock_guard lock(_mutex);
+    if (plugin->initState != OptiPlugin::InitState::Running ||
+        std::ranges::any_of(_plugins, [](const auto& p) { return p->resources.size != 0; }))
+        return false;
+    plugin->resources = *callbacks;
+    return true;
+}
+
 const OptiPluginApi _api = {
     .size = sizeof(OptiPluginApi),
     .version = OPTI_PLUGIN_API_VERSION,
@@ -545,6 +559,7 @@ const OptiPluginApi _api = {
     .ReInitUpscalers = Api_ReInitUpscalers,
 
     .RegisterProvider = Api_RegisterProvider,
+    .RegisterD3D12Resources = Api_RegisterD3D12Resources,
 };
 } // namespace
 
@@ -617,7 +632,16 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::s
     auto providers = std::move(plugin->pendingProviders);
     plugin->pendingProviders.clear();
     const bool keep = plugin->initState == OptiPlugin::InitState::Accepted;
+    if (!keep)
+        plugin->resources = {};
     lock.unlock();
+
+    if (keep && plugin->resources.size && !D3D12Resources::Activate(module, plugin->resources))
+    {
+        std::lock_guard guard(_mutex);
+        plugin->resources = {};
+        LOG_ERROR("[{}] D3D12 callbacks must belong to the plugin and stay loaded", plugin->name);
+    }
 
     // Outside the lock: registering resolves the ini settings that name it
     for (const auto& provider : providers)

@@ -30,12 +30,11 @@
 #include <detours/detours.h>
 
 #include <dxgi1_6.h>
-#include <wrl/client.h>
 #include <misc/IdentifyGpu.h>
 #include <misc/GpuMemory.h>
 #include <misc/GpuMemTally.h>
 #include <misc/CustomProviders.h>
-#include "../../plugins/WoWDx12Buffers/WoWDx12Buffers.h"
+#include <plugins/D3D12Resources.h>
 
 #include <atomic>
 
@@ -1779,6 +1778,7 @@ static ULONG D3D12DeviceRelease(IUnknown* device, PFN_Release original)
 
             // Also for a tracked device that never became current: the kept Reflex/low latency devices must not
             // point at a destroyed device
+            D3D12Resources::Retire("device-released", device);
             native::lowlatency::OnDeviceReleased(device);
         }
     }
@@ -1897,7 +1897,6 @@ static HRESULT hkCheckFeatureSupport(ID3D12Device* device, D3D12_FEATURE Feature
 // GPU memory by module (misc/GpuMemory.h). Placed resources are not counted, their heap is. A hooked entry point can be
 // reached from another hooked one inside D3D12: only the outermost call counts, with the caller's return address.
 static thread_local int t_gpuMemDepth = 0;
-static std::atomic<HMODULE> wowBufferModule {};
 
 struct GpuMemScope
 {
@@ -1993,7 +1992,7 @@ static HRESULT hkCreateHeap(ID3D12Device* device, const D3D12_HEAP_DESC* pDesc, 
     else if (t_gpuMemDepth == 2 && GpuMemory::Active() && SUCCEEDED(created) && pDesc && ppvHeap && *ppvHeap)
     {
         // The ASI's own heap replaces committed calls. Count it without changing its residency priority.
-        if (const auto asi = wowBufferModule.load(); asi && Util::GetCallerModule(caller) == asi)
+        if (D3D12Resources::IsPluginCall(caller))
             GpuMemory::Note(static_cast<IUnknown*>(*ppvHeap), pDesc->SizeInBytes, pDesc->Properties.Type,
                             pDesc->Properties.MemoryPoolPreference, caller, 0);
     }
@@ -2077,216 +2076,6 @@ static HRESULT hkCreateCommittedResource3(ID3D12Device10* device, const D3D12_HE
     return created;
 }
 
-namespace
-{
-std::atomic<const wowbuf::Api*> observer {};
-std::atomic<void*> bufferProperties {};
-std::atomic<IDXGISwapChain*> wowBufferChain {};
-wowbuf::Coverage coverage;
-
-struct WatchWoWBuffers
-{
-    const wowbuf::Api* api = observer.load();
-    UINT token;
-    WatchWoWBuffers(wowbuf::Method method, UINT n, ID3D12Pageable* const* list, ID3D12DeviceChild* one = nullptr)
-        : token(api ? api->observe(method, n, list, one) : 0)
-    {
-    }
-    HRESULT End(HRESULT hr) const
-    {
-        if (token == 1)
-            api->finish(hr);
-        return hr;
-    }
-};
-
-rewrite_signature<decltype(&ID3D12Device::MakeResident)>::type makeResident;
-rewrite_signature<decltype(&ID3D12Device::Evict)>::type evict;
-rewrite_signature<decltype(&ID3D12Device3::EnqueueMakeResident)>::type enqueue;
-rewrite_signature<decltype(&ID3D12Device::CreateSharedHandle)>::type share;
-rewrite_signature<decltype(&ID3D12Resource::GetHeapProperties)>::type properties;
-
-HRESULT WINAPI ObserveResident(ID3D12Device* d, UINT n, ID3D12Pageable* const* objects)
-{
-    WatchWoWBuffers w(wowbuf::Resident, n, objects);
-    return w.End(makeResident(d, n, objects));
-}
-HRESULT WINAPI ObserveEvict(ID3D12Device* d, UINT n, ID3D12Pageable* const* objects)
-{
-    WatchWoWBuffers w(wowbuf::Evict, n, objects);
-    return w.End(evict(d, n, objects));
-}
-HRESULT WINAPI ObserveEnqueue(ID3D12Device3* d, D3D12_RESIDENCY_FLAGS flags, UINT n, ID3D12Pageable* const* objects,
-                              ID3D12Fence* fence, UINT64 value)
-{
-    WatchWoWBuffers w(wowbuf::Enqueue, n, objects);
-    return w.End(enqueue(d, flags, n, objects, fence, value));
-}
-HRESULT WINAPI ObserveShare(ID3D12Device* d, ID3D12DeviceChild* object, const SECURITY_ATTRIBUTES* attributes,
-                            DWORD access, LPCWSTR name, HANDLE* handle)
-{
-    WatchWoWBuffers w(wowbuf::Share, 1, nullptr, object);
-    return w.End(share(d, object, attributes, access, name, handle));
-}
-HRESULT WINAPI ObserveProperties(ID3D12Resource* resource, D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS* flags)
-{
-    WatchWoWBuffers w(wowbuf::Properties, 1, nullptr, resource);
-    return w.End(properties(resource, heap, flags));
-}
-
-// At startup take the resource method from a real default buffer without allocating one or keeping it alive.
-void InstallWoWBufferHooks(ID3D12Device* d, void* getter)
-{
-    using namespace wowbuf;
-    ID3D12Device3* d3 = nullptr;
-    if (FAILED(d->QueryInterface(IID_PPV_ARGS(&d3))))
-        return;
-    auto** table = *reinterpret_cast<void***>(d);
-    coverage.target[Resident] = UINT_PTR(table[slot[Resident]]);
-    coverage.target[Evict] = UINT_PTR(table[slot[Evict]]);
-    coverage.target[Share] = UINT_PTR(table[slot[Share]]);
-    coverage.target[Enqueue] = UINT_PTR((*reinterpret_cast<void***>(d3))[slot[Enqueue]]);
-    coverage.target[Properties] = UINT_PTR(getter);
-    d3->Release();
-    for (UINT i = 0; i < Count; ++i)
-        for (UINT j = 0; j < i; ++j)
-            if (!coverage.target[i] || coverage.target[i] == coverage.target[j])
-                return;
-    auto& result = coverage.extra;
-    result = DetourTransactionBegin();
-    if (result != NO_ERROR)
-        return;
-    result = DetourUpdateThread(GetCurrentThread());
-    UINT mask = 0;
-    auto add = [&]<class F>(Method method, F& original, F hook)
-    {
-        if (result != NO_ERROR)
-            return;
-        original = reinterpret_cast<F>(coverage.target[method]);
-        result = coverage.attach[method] = DetourAttach(&(PVOID&) original, hook);
-        mask |= 1u << method;
-    };
-    add(Resident, makeResident, ObserveResident);
-    add(Evict, evict, ObserveEvict);
-    add(Enqueue, enqueue, ObserveEnqueue);
-    add(Share, share, ObserveShare);
-    add(Properties, properties, ObserveProperties);
-    if (result != NO_ERROR)
-        DetourTransactionAbort();
-    else if ((result = DetourTransactionCommit()) == NO_ERROR)
-        coverage.installed |= mask;
-    LOG_INFO("WoWDx12Buffers: extra hooks result={}, mask={:X}", result, coverage.installed);
-}
-
-void RemoveWoWBufferHooks()
-{
-    if (const auto* api = observer.load())
-    {
-        api->stop("hooks-removed");
-        return; // The pinned use hooks still protect objects already handed to the game.
-    }
-    if (coverage.extra == NO_ERROR)
-    {
-        DetourDetach(&(PVOID&) makeResident, ObserveResident);
-        DetourDetach(&(PVOID&) evict, ObserveEvict);
-        DetourDetach(&(PVOID&) enqueue, ObserveEnqueue);
-        DetourDetach(&(PVOID&) share, ObserveShare);
-        DetourDetach(&(PVOID&) properties, ObserveProperties);
-    }
-}
-} // namespace
-
-void D3D12Hooks::StopWoWBuffers(IDXGISwapChain* chain, const char* reason)
-{
-    if (!chain || chain == wowBufferChain.load())
-        if (const auto* api = observer.load())
-            api->stop(reason);
-}
-
-void D3D12Hooks::SetWoWBufferModule(HMODULE module) { wowBufferModule.store(module); }
-
-void D3D12Hooks::PresentWoWBuffers(IDXGISwapChain* chain, ID3D12Device* device, ID3D12CommandQueue* fgGameQueue)
-{
-    // A module loaded by another ASI loader does not override OptiScaler's startup choice.
-    const auto module = wowBufferModule.load();
-    if (!module)
-        return;
-    static std::atomic_bool tried { false };
-    static IUnknown* selectedDevice = nullptr; // Identity only; the presenter owns the device.
-    const auto& state = State::Instance();
-    // The FSR proxy presents the game's frames even with generation paused. Its inner DXGI chain never owns the
-    // allocator.
-    const bool fg = fgGameQueue != nullptr;
-    const auto* proxy = state.currentFGSwapchain;
-    if (!chain || (fg ? chain != proxy : proxy || chain != state.currentRealSwapchain))
-        return;
-    const auto* api = observer.load();
-    if (api && wowBufferChain.load() != chain)
-        return api->stop("chain-changed");
-    const bool builtInFsrFg = state.activeFgOutput == FGOutput::FSRFG && state.activeFsrFgProvider.empty();
-    const bool supported =
-        fg ? state.activeFgInput == FGInput::Upscaler && builtInFsrFg
-           : state.activeFgInput == FGInput::NoFG && (state.activeFgOutput == FGOutput::NoFG || builtInFsrFg);
-    if (!api && (!supported || tried.load() || !device || !bufferProperties.load()))
-        return;
-    const auto* cfg = Config::Instance();
-    const char* reason = nullptr;
-    if (!supported)
-        reason = "unsupported-fg-route";
-    else if (state.swapchainInteropApi != SwapchainInteropApi::None)
-        reason = "unsupported-interop";
-    else if (VkPresentBridge::OutputActive())
-        reason = "vulkan-output";
-    else if (cfg->DlssNrEnabled.value_or_default())
-        reason = "neural-rendering-enabled";
-    else if (!o_CreateCommittedResource)
-        reason = "resource-hook-unavailable";
-    else if (cfg->UESpoofIntelAtomics64.value_or_default())
-        reason = "intel-atomics-spoof";
-    if (api && reason)
-        return api->stop(reason);
-
-    Microsoft::WRL::ComPtr<ID3D12Device> gameDevice;
-    if (fg)
-    {
-        // FGPresent can fall back to the library queue while the game's queue is unavailable.
-        const auto* output = dynamic_cast<IFGFeature_Dx12*>(state.currentFG);
-        if (!output || output->GameCommandQueue() != fgGameQueue)
-            return;
-        if (FAILED(fgGameQueue->GetDevice(IID_PPV_ARGS(&gameDevice))))
-            return StopWoWBuffers(chain, "device-unavailable");
-        device = gameDevice.Get();
-    }
-    Microsoft::WRL::ComPtr<IUnknown> identity;
-    if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(&identity))) || !identity)
-        return StopWoWBuffers(chain, "device-identity");
-    if (api)
-    {
-        if (identity.Get() != selectedDevice)
-            api->stop("device-changed");
-        return;
-    }
-    if (tried.exchange(true))
-        return;
-    const auto get = reinterpret_cast<wowbuf::GetApi>(GetProcAddress(module, "WoWDx12BuffersApi"));
-    if (reason || !get || !(api = get()))
-    {
-        LOG_ERROR("WoWDx12Buffers: not started (reason={})", reason ? reason : "asi-incompatible");
-        return;
-    }
-    InstallWoWBufferHooks(device, bufferProperties.load());
-    if (!api->start(device, chain, &coverage, &observer))
-    {
-        LOG_ERROR("WoWDx12Buffers: worker startup failed");
-        return;
-    }
-    wowBufferChain.store(chain);
-    selectedDevice = identity.Get();
-    observer.store(api);
-    LOG_INFO("WoWDx12Buffers: verifying hooks={:X}, presenter={}, TEMP/WoWDx12Buffers-{}.log", coverage.installed,
-             fg ? "FSRFG" : "DXGI", GetCurrentProcessId());
-}
-
 VALIDATE_HOOK(hkCreateCommittedResource, PFN_CreateCommittedResource)
 static HRESULT hkCreateCommittedResource(ID3D12Device* device, const D3D12_HEAP_PROPERTIES* pHeapProperties,
                                          D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC* pDesc,
@@ -2294,6 +2083,7 @@ static HRESULT hkCreateCommittedResource(ID3D12Device* device, const D3D12_HEAP_
                                          const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riidResource,
                                          void** ppvResource)
 {
+    void* caller = _ReturnAddress();
     if (!_skipCommitedResource)
     {
         D3D12_RESOURCE_DESC localDesc = {};
@@ -2315,26 +2105,32 @@ static HRESULT hkCreateCommittedResource(ID3D12Device* device, const D3D12_HEAP_
         }
     }
 
-    void* caller = _ReturnAddress();
     GpuMemScope gpuMemScope;
-    const auto* api = gpuMemScope.outer ? observer.load() : nullptr;
-    HRESULT result = E_FAIL;
-    const auto ticket =
-        api ? api->beginCreate(UINT_PTR(caller), device, pHeapProperties, HeapFlags, pDesc, InitialResourceState,
-                               pOptimizedClearValue, riidResource, ppvResource, &result)
-            : wowbuf::Original;
-    if (ticket == wowbuf::Delivered)
-        return result;
+    const auto* api = gpuMemScope.outer ? D3D12Resources::callbacks.load() : nullptr;
+    OptiD3D12Create request;
+    uintptr_t ticket = 0;
+    if (api && ppvResource && riidResource == __uuidof(ID3D12Resource))
+    {
+        request = { device, UINT_PTR(caller),     pHeapProperties,     HeapFlags,
+                    pDesc,  InitialResourceState, pOptimizedClearValue };
+        if (auto* replacement = api->BeforeCreate(&request, &ticket))
+        {
+            *ppvResource = replacement;
+            return S_OK;
+        }
+    }
     const HRESULT created = o_CreateCommittedResource(device, pHeapProperties, HeapFlags, pDesc,
                                                       InitialResourceState, pOptimizedClearValue,
                                                       riidResource, ppvResource);
-    if (ticket)
-        api->created(ticket, device, created,
-                     SUCCEEDED(created) ? static_cast<ID3D12Resource*>(*ppvResource) : nullptr);
-    if (!bufferProperties.load() && created == S_OK && ppvResource && *ppvResource && pDesc &&
-        pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && pHeapProperties &&
-        pHeapProperties->Type == D3D12_HEAP_TYPE_DEFAULT && riidResource == __uuidof(ID3D12Resource))
-        bufferProperties.store((*reinterpret_cast<void***>(*ppvResource))[wowbuf::slot[wowbuf::Properties]]);
+    if (api && ppvResource && riidResource == __uuidof(ID3D12Resource))
+    {
+        auto* resource = created == S_OK ? static_cast<ID3D12Resource*>(*ppvResource) : nullptr;
+        if (resource && pDesc && pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && pHeapProperties &&
+            pHeapProperties->Type == D3D12_HEAP_TYPE_DEFAULT)
+            D3D12Resources::ObserveBuffer(resource);
+        if (ticket)
+            api->AfterCreate(&request, ticket, created, resource);
+    }
 
     if (gpuMemScope.outer)
         GpuMemNoteCommitted(device, pHeapProperties, pDesc, created, ppvResource, caller);
@@ -2389,7 +2185,7 @@ VALIDATE_HOOK(hkSetResidencyPriority, PFN_SetResidencyPriority)
 static HRESULT hkSetResidencyPriority(ID3D12Device1* This, UINT NumObjects, ID3D12Pageable* const* ppObjects,
                                       const D3D12_RESIDENCY_PRIORITY* pPriorities)
 {
-    WatchWoWBuffers w(wowbuf::Priority, NumObjects, ppObjects);
+    D3D12Resources::Use w(OptiD3D12_SetResidencyPriority, NumObjects, ppObjects);
     auto result = o_SetResidencyPriority(This, NumObjects, ppObjects, pPriorities);
     w.End(result);
 
@@ -2400,7 +2196,7 @@ static HRESULT hkSetResidencyPriority(ID3D12Device1* This, UINT NumObjects, ID3D
 
     // HACK: AMD Windows 25.20 drivers fail in xess/xefg with E_INVALIDARG
     // This hack allows them to work without the priority being actually set
-    if (!w.token && FAILED(result))
+    if (!w.ticket && FAILED(result))
     {
         auto callerModule = Util::GetCallerModule(_ReturnAddress());
         auto xefgModule = XeFGProxy::Module();
@@ -2805,8 +2601,9 @@ static void HookToDevice(ID3D12Device* InDevice)
         // HACK: see reason in hkSetResidencyPriority
         if (o_SetResidencyPriority != nullptr)
         {
-            coverage.target[wowbuf::Priority] = UINT_PTR(o_SetResidencyPriority);
-            coverage.attach[wowbuf::Priority] = DetourAttach(&(PVOID&) o_SetResidencyPriority, hkSetResidencyPriority);
+            auto* target = reinterpret_cast<void*>(o_SetResidencyPriority);
+            D3D12Resources::Attached(OptiD3D12_SetResidencyPriority, target,
+                                     DetourAttach(&(PVOID&) o_SetResidencyPriority, hkSetResidencyPriority));
         }
 
         // The resource creation hooks were installed only for the Unreal atomics spoof, which meant
@@ -2838,19 +2635,16 @@ static void HookToDevice(ID3D12Device* InDevice)
 
         if (o_CreateCommittedResource != nullptr)
         {
-            coverage.target[wowbuf::Create] = UINT_PTR(o_CreateCommittedResource);
-            coverage.attach[wowbuf::Create] =
-                DetourAttach(&(PVOID&) o_CreateCommittedResource, hkCreateCommittedResource);
+            auto* target = reinterpret_cast<void*>(o_CreateCommittedResource);
+            D3D12Resources::Attached(OptiD3D12_CreateCommittedResource, target,
+                                     DetourAttach(&(PVOID&) o_CreateCommittedResource, hkCreateCommittedResource));
         }
 
         if (o_CreatePlacedResource != nullptr)
             DetourAttach(&(PVOID&) o_CreatePlacedResource, hkCreatePlacedResource);
 
         auto detourResult = DetourTransactionCommit();
-        coverage.existing = detourResult;
-        for (auto k : { wowbuf::Create, wowbuf::Priority })
-            if (detourResult == NO_ERROR && coverage.target[k] && coverage.attach[k] == NO_ERROR)
-                coverage.installed |= 1u << k;
+        D3D12Resources::Committed(detourResult);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to detour ID3D12Device methods, error: {:X}", detourResult);
@@ -2949,7 +2743,6 @@ static void UnhookDevice()
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
-    RemoveWoWBufferHooks();
 
     if (o_CreateSampler != nullptr)
         DetourDetach(&(PVOID&) o_CreateSampler, hkCreateSampler);
@@ -3063,7 +2856,6 @@ void D3D12Hooks::Unhook()
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
-    RemoveWoWBufferHooks();
 
     if (o_CreateSampler != nullptr)
         DetourDetach(&(PVOID&) o_CreateSampler, hkCreateSampler);
