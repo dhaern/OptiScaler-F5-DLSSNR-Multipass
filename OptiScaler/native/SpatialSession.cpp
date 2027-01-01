@@ -10,6 +10,7 @@
 #include <inputs/FG/Upscaler_Inputs_Dx12.h>
 #include <magic_enum.hpp>
 #include <resource_tracking/GenericDepth_Dx12.h>
+#include <shaders/format_transfer/FT_Dx12.h>
 
 namespace native::fsr1
 {
@@ -134,6 +135,8 @@ struct Work
     UINT64 number = 0;
     std::atomic<UINT> live {};
     std::atomic<bool> executed {};
+    IFGFeature_Dx12* fg = nullptr;
+    UINT64 fgFrame = 0;
     int fgIndex = -1;
     std::atomic<bool> expired {};
     void Predicate(List* list, bool game);
@@ -236,6 +239,13 @@ void Work::Predicate(List* list, bool game)
 
 struct Generation
 {
+    struct Scratch
+    {
+        Work* owner = nullptr;
+        ComPtr<Resource> source, image;
+        FT_Dx12::Recording recording;
+    } scratch[BUFFER_COUNT];
+
     Key key;
     UINT64 options = 0, bytes = 0;
     std::shared_ptr<std::atomic<UINT64>> clock;
@@ -280,6 +290,22 @@ struct Generation
                     return false;
         return !lost;
     }
+    void RetireSources()
+    {
+        // Release game resources outside submit, even when FG stops requesting new captures.
+        ComPtr<Resource> retired[BUFFER_COUNT];
+        Submission lock;
+        for (UINT i = 0; i < std::size(scratch); ++i)
+        {
+            auto& image = scratch[i];
+            auto* w = image.owner;
+            if (w && !w->live && w->block->Done(*w))
+            {
+                retired[i].Swap(image.source);
+                image.owner = nullptr;
+            }
+        }
+    }
     bool Reserve()
     {
         UINT free = 0, flight = 0;
@@ -300,6 +326,7 @@ struct Generation
     Work* Acquire(UINT slot)
     {
         Work* free = nullptr;
+        ComPtr<Resource> retired;
         bool consumed[NativeProducer::kBanks] {}, finished[NativeProducer::kBanks] {};
         {
             Submission lock;
@@ -317,6 +344,12 @@ struct Generation
                     if (!w.live && b->Done(w))
                     {
                         free = &w;
+                        for (auto& image : scratch)
+                            if (image.owner == &w)
+                            {
+                                retired.Swap(image.source);
+                                image.owner = nullptr;
+                            }
                         w.block = b;
                         w.number = ++*clock;
                         w.executed = false;
@@ -394,6 +427,22 @@ static void Drop(Work* w)
     auto* g = w->block->owner;
     if (--w->live == 0)
         --g->open;
+}
+
+void RetireHudless(Work* uiRead, Queue* submittedTo)
+{
+    if (!uiRead)
+        return;
+    if (submittedTo)
+    {
+        Submission lock;
+        if (!uiRead->block->Signal(submittedTo, *uiRead, uiRead->block->owner->key.device))
+        {
+            lost = true;
+            return; // No fence covers this read. Keep its generation pinned.
+        }
+    }
+    Drop(uiRead);
 }
 
 void ReleaseRecording(const void* list)
@@ -504,6 +553,8 @@ static void Feed(List* list, Generation& g, Work& w)
     ++feeds;
     if (!Config::Instance()->FGDisableHudless.value_or_default() && fg->IsActive() && !fg->IsPaused())
     {
+        w.fg = fg;
+        w.fgFrame = fg->FrameCount();
         w.fgIndex = fg->GetIndex();
         ++w.live;
         if (auto* missed = pending.exchange(&w))
@@ -512,6 +563,77 @@ static void Feed(List* list, Generation& g, Work& w)
             Drop(missed);
         }
     }
+}
+
+bool RecordHudless(ListState& s, List* list, Resource* source, List* ui, FT_Dx12& transfer, Work*& uiRead)
+{
+    if (uiRead || ui == list || lost || ui->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return false;
+
+    auto* w = s.hudless;
+    auto& g = *w->block->owner;
+    Generation::Scratch* slot = nullptr;
+    {
+        Submission lock;
+        for (auto& candidate : g.scratch)
+        {
+            auto* prior = candidate.owner;
+            if (prior && (prior->live || !prior->block->Done(*prior)))
+                continue;
+            slot = &candidate;
+            slot->owner = w;
+            break;
+        }
+    }
+    if (!slot || lost)
+        return false;
+
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if (!slot->image)
+    {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support { DXGI_FORMAT_B8G8R8A8_UNORM };
+        if (FAILED(s.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+            !(support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) ||
+            !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+            return false;
+        ScopedSkipHeapCapture skip;
+        auto& heap = slot->recording.heap;
+        if (!heap.GetHeapCSU() && !heap.Initialize(s.device, 1, 1, 0))
+            return false;
+        const CD3DX12_HEAP_PROPERTIES props(D3D12_HEAP_TYPE_DEFAULT);
+        const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(support.Format, g.key.outputWidth, g.key.outputHeight, 1, 1, 1,
+                                                       0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(s.device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, uav, nullptr,
+                                                     IID_PPV_ARGS(&slot->image))))
+            return false;
+    }
+
+    ++w->live;
+    uiRead = w;
+    slot->source = source;
+    auto* image = slot->image.Get();
+    // Replays use the same predicate as the old copy. Order consecutive writes to the private UAV.
+    D3D12_RESOURCE_BARRIER before[] = { CD3DX12_RESOURCE_BARRIER::UAV(image),
+                                        CD3DX12_RESOURCE_BARRIER::Transition(
+                                            source, s.copyState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) };
+    list->ResourceBarrier(2, before);
+    transfer.Record(list, source, image, slot->recording);
+    std::swap(before[1].Transition.StateBefore, before[1].Transition.StateAfter);
+    list->ResourceBarrier(1, &before[1]);
+    if (!s.compute.signature)
+        list->SetComputeRootSignature(nullptr);
+    EmitRestore(s, list);
+
+    D3D12_RESOURCE_BARRIER copy[] = {
+        CD3DX12_RESOURCE_BARRIER::Transition(image, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        CD3DX12_RESOURCE_BARRIER::Transition(transfer.Buffer(), uav, D3D12_RESOURCE_STATE_COPY_DEST)
+    };
+    ui->ResourceBarrier(2, copy);
+    ui->CopyResource(transfer.Buffer(), image);
+    for (auto& barrier : copy)
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    ui->ResourceBarrier(2, copy);
+    return true;
 }
 
 void HandHudless(List* list, ListState& s)
@@ -546,11 +668,17 @@ void HandHudless(List* list, ListState& s)
     image.height = desc.Height;
     image.frameIndex = w->fgIndex;
     image.validity = FG_ResourceValidity::ValidButMakeCopy;
+    if (s.canTransfer && fg == w->fg && fg->FrameCount() == w->fgFrame && fg->GetIndex() == w->fgIndex &&
+        state.activeFgInput == FGInput::Upscaler && state.activeFgOutput == FGOutput::FSRFG &&
+        state.swapchainInteropApi == SwapchainInteropApi::None && !state.hdrOutputActive &&
+        state.outputColorSpace.transfer == ColorTransfer::SRGB)
+        s.hudless = w;
     w->Predicate(list, false);
     if (fg->SetResource(&image))
         ++hudless;
     else
         ++missingHud;
+    s.hudless = nullptr;
     list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
 }
 
@@ -824,6 +952,10 @@ struct Session
             Publish(nullptr);
             return false;
         }
+        if (active)
+            active->RetireSources();
+        if (other)
+            other->RetireSources();
         switching = !running || !passes || (count && !served);
         const auto settings = Options();
         if (other && other->Ready() && other->Done() &&

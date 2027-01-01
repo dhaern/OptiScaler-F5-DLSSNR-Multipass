@@ -63,8 +63,22 @@ bool FT_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InR
 
     _counter++;
     _counter = _counter % FT_NUM_OF_HEAPS;
-    FrameDescriptorHeap& currentHeap = _frameHeaps[_counter];
+    Record(InCmdList, InResource, OutResource, _frameHeaps[_counter]);
+    return true;
+}
 
+void FT_Dx12::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resource* target,
+                     Recording& recording)
+{
+    // A replayable game list can outlive the FG slot's transfer object.
+    recording.root = _rootSignature;
+    recording.pipeline = _pipelineState;
+    Record(list, source, target, recording.heap);
+}
+
+void FT_Dx12::Record(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InResource, ID3D12Resource* OutResource,
+                     FrameDescriptorHeap& currentHeap)
+{
     CreateShaderResourceView(_device, InResource, currentHeap.GetSrvCPU(0));
     CreateUnorderedAccessView(_device, OutResource, currentHeap.GetUavCPU(0), 0);
 
@@ -84,8 +98,6 @@ bool FT_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InR
     dispatchHeight = (inDesc.Height + InNumThreadsY - 1) / InNumThreadsY;
 
     InCmdList->Dispatch(dispatchWidth, dispatchHeight, 1);
-
-    return true;
 }
 
 FT_Dx12::FT_Dx12(std::string InName, ID3D12Device* InDevice, DXGI_FORMAT InFormat)

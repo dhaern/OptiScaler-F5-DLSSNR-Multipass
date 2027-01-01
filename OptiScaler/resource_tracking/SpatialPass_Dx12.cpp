@@ -544,6 +544,14 @@ void Detect(List* list, ListState& s, Facts f)
             ++hudless;
             s.copyAfterDraw = f.output.resource;
             s.copyState = compute ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
+            const auto* t = s.Last(f.output.resource);
+            s.canTransfer = f.tracked && !f.afterBundle && !f.predicated && !f.indirect && !f.bindless &&
+                            f.listType == D3D12_COMMAND_LIST_TYPE_DIRECT && s.heapCount && side.signature &&
+                            !f.enhanced && !f.pendingTransition && t && !t->pending && t->after == s.copyState &&
+                            f.output.kind == uint8_t(compute ? Kind::Uav : Kind::Rtv) &&
+                            f.output.format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                            f.outputDesc.Format == f.output.format && pass_detail::Texture(f.output, f.outputDesc) &&
+                            !(f.outputDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
         }
         return;
     }

@@ -153,6 +153,8 @@ struct ListState
 {
     fsr1::Work* work = nullptr;
     fsr1::Work* sharpen = nullptr;
+    fsr1::Work* hudless = nullptr; // Only during the game's synchronous SetResource.
+    bool canTransfer = false;
     ID3D12Resource* copyAfterDraw = nullptr;
     D3D12_RESOURCE_STATES copyState {};
     bool jitterChosen = false;

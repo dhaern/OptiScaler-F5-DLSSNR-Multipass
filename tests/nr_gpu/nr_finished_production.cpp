@@ -41,6 +41,7 @@ class ProductionBase
     std::string _name;
     ID3D12Device* _device;
     bool _init = false;
+    bool _inList = false;
     ID3D12RootSignature* _rootSignature = nullptr;
     uint32_t _srcCount = 0, _uavCount = 0, _cbvCount = 0, _rtvCount = 0, _samplerCount = 0;
     std::vector<CD3DX12_DESCRIPTOR_RANGE1> _descriptorRanges;

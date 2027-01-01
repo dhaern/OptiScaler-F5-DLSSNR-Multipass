@@ -5,6 +5,7 @@
 
 #include <hudfix/Hudfix_Dx12.h>
 #include <misc/DeferredRelease.h>
+#include <native/SpatialSession.h>
 
 #include <magic_enum.hpp>
 
@@ -123,6 +124,23 @@ void IFGFeature_Dx12::SubmitSCCommandList(UINT index)
     _scCommandListResetted[index] = false;
 }
 
+bool IFGFeature_Dx12::CloseAndExecuteUICommandList(UINT index)
+{
+    auto* read = std::exchange(_uiHudless[index], nullptr);
+    auto closeResult = _uiCommandList[index]->Close();
+    if (FAILED(closeResult))
+    {
+        native::fsr1::RetireHudless(read, nullptr);
+        LOG_ERROR("_uiCommandList[{}]->Close() error: {:X}", index, (UINT) closeResult);
+        return false;
+    }
+
+    auto* queue = _gameCommandQueue;
+    queue->ExecuteCommandLists(1, (ID3D12CommandList**) &_uiCommandList[index]);
+    native::fsr1::RetireHudless(read, queue);
+    return true;
+}
+
 bool IFGFeature_Dx12::SubmitUICommandList(UINT index)
 {
     if (index >= BUFFER_COUNT || !_uiCommandListResetted[index])
@@ -138,14 +156,8 @@ bool IFGFeature_Dx12::SubmitUICommandList(UINT index)
     LOG_DEBUG("Executing _uiCommandList[{}]: {:X}, fence {}", index, (size_t) _uiCommandList[index],
               _uiAllocatorFenceValues[index]);
 
-    auto closeResult = _uiCommandList[index]->Close();
-    if (FAILED(closeResult))
-    {
-        LOG_ERROR("_uiCommandList[{}]->Close() error: {:X}", index, (UINT) closeResult);
+    if (!CloseAndExecuteUICommandList(index))
         return false;
-    }
-
-    _gameCommandQueue->ExecuteCommandLists(1, (ID3D12CommandList**) &_uiCommandList[index]);
     _uiCommandListResetted[index] = false;
 
     auto signalResult = _gameCommandQueue->Signal(_uiFence, _uiAllocatorFenceValues[index]);

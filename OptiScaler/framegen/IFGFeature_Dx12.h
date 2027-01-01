@@ -12,6 +12,11 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+namespace native::fsr1
+{
+struct Work;
+}
+
 struct Dx12Resource
 {
     FG_ResourceType type;
@@ -82,6 +87,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     std::mutex _scFenceMutex; // FG dispatch and present signal it from different threads
 
     ID3D12GraphicsCommandList* _uiCommandList[BUFFER_COUNT] {};
+    native::fsr1::Work* _uiHudless[BUFFER_COUNT] {};
     ID3D12CommandAllocator* _uiCommandAllocator[BUFFER_COUNT] {};
     bool _uiCommandListResetted[BUFFER_COUNT] { false, false, false, false };
     UINT64 _uiAllocatorFenceValues[BUFFER_COUNT] {};
@@ -122,6 +128,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     void ReleaseFences();
     bool WaitForFenceValue(ID3D12Fence* fence, HANDLE event, UINT64 value);
     UINT64 SignalSCFence();
+    bool CloseAndExecuteUICommandList(UINT index);
     void SubmitSCCommandList(UINT index);
     virtual void CreateObjects(ID3D12Device* InDevice) = 0;
 
